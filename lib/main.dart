@@ -16,6 +16,9 @@ const _kSecret = 'se_api_secret';
 const serverUrl = String.fromEnvironment('SERVER_URL');
 const appToken = String.fromEnvironment('APP_TOKEN');
 
+/// 密钥保存后 +1，图片页据此自动重新检测上一张图。
+final keysSaved = ValueNotifier<int>(0);
+
 const minAiChars = 255; // AI 文字检测的最少字符数
 const minPlagChars = 100; // 查重的最少字符数
 
@@ -91,13 +94,33 @@ class _ImageTabState extends State<ImageTab> {
   String? _error;
   bool _loading = false;
 
+  @override
+  void initState() {
+    super.initState();
+    keysSaved.addListener(_retry);
+  }
+
+  @override
+  void dispose() {
+    keysSaved.removeListener(_retry);
+    super.dispose();
+  }
+
+  // 填完密钥后，如果刚才那张图因为没密钥失败了，自动再测一次
+  void _retry() {
+    if (_image != null && _error != null && !_loading) _detect();
+  }
+
   Future<void> _pick(ImageSource source) async {
     // 不压缩、不缩放，尽量保留原图里的检测痕迹
     final picked = await ImagePicker().pickImage(source: source);
     if (picked == null) return;
+    _image = File(picked.path);
+    await _detect();
+  }
 
+  Future<void> _detect() async {
     setState(() {
-      _image = File(picked.path);
       _score = null;
       _error = null;
       _loading = true;
@@ -487,6 +510,7 @@ Future<void> showKeyDialog(BuildContext context) async {
           onPressed: () async {
             await prefs.setString(_kUser, seUser.text.trim());
             await prefs.setString(_kSecret, seSecret.text.trim());
+            keysSaved.value++;
             if (ctx.mounted) Navigator.pop(ctx);
           },
           child: const Text('保存'),
