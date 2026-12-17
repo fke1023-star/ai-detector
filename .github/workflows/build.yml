@@ -21,7 +21,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          cache: true
+          cache: false
 
       - name: Generate Android/iOS project files
         run: |
@@ -33,7 +33,7 @@ jobs:
           # iOS 相机/相册说明（以后在 Mac 上编苹果版用）
           P=ios/Runner/Info.plist
           grep -q NSCameraUsageDescription $P || \
-            sed -i 's#<dict>#<dict>\n\t<key>NSCameraUsageDescription</key>\n\t<string>拍照后检测是否为 AI 生成</string>\n\t<key>NSPhotoLibraryUsageDescription</key>\n\t<string>从相册选图检测是否为 AI 生成</string>#' $P
+            sed -i '0,/<dict>/s#<dict>#<dict>\n\t<key>NSCameraUsageDescription</key>\n\t<string>拍照后检测是否为 AI 生成</string>\n\t<key>NSPhotoLibraryUsageDescription</key>\n\t<string>从相册选图检测是否为 AI 生成</string>#' $P
 
           # 安卓 lint 在分析 image_picker 插件时会崩（lint 自身的 bug），release 编译时跳过 lint
           G=android/app/build.gradle.kts
