@@ -1,0 +1,60 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android/iOS project files
+        run: |
+          flutter create . --platforms=android,ios --org com.franke --project-name ai_detector
+          # release 版需要联网权限
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.INTERNET' $M || \
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' $M
+          # iOS 相机/相册说明（以后在 Mac 上编苹果版用）
+          P=ios/Runner/Info.plist
+          grep -q NSCameraUsageDescription $P || \
+            sed -i 's#<dict>#<dict>\n\t<key>NSCameraUsageDescription</key>\n\t<string>拍照后检测是否为 AI 生成</string>\n\t<key>NSPhotoLibraryUsageDescription</key>\n\t<string>从相册选图检测是否为 AI 生成</string>#' $P
+
+      - run: flutter pub get
+
+      - name: Build APK
+        run: flutter build apk --release
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/AIDetector.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AIDetector-apk
+          path: dist/AIDetector.apk
+
+      - name: Publish APK as a release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: AI Detector build ${{ github.run_number }}
+          files: dist/AIDetector.apk
+          make_latest: true
