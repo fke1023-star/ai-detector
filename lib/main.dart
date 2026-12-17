@@ -1,21 +1,23 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
-// 所有密钥由用户在 APP 的设置页里填写，只保存在手机上，不编进安装包。
-const _kUser = 'se_api_user'; // Sightengine（图片）
+// 图片：Sightengine 密钥由用户在 APP 的设置页里填写，只保存在手机上。
+const _kUser = 'se_api_user';
 const _kSecret = 'se_api_secret';
-const _kClEmail = 'cl_email'; // Copyleaks（文字）
-const _kClKey = 'cl_api_key';
-const _kClToken = 'cl_token';
-const _kClTokenExp = 'cl_token_exp';
 
-const minTextLength = 255; // Copyleaks AI 文字检测的最少字符数
+// 文字：走自己的 Supabase 服务器，Copyleaks 账号只放在服务器上。
+// 这两个值由 GitHub 编译时传入（见 README）。
+const serverUrl = String.fromEnvironment('SERVER_URL');
+const appToken = String.fromEnvironment('APP_TOKEN');
+
+const minAiChars = 255; // AI 文字检测的最少字符数
+const minPlagChars = 100; // 查重的最少字符数
 
 void main() => runApp(const DetectorApp());
 
@@ -199,9 +201,10 @@ class TextTab extends StatefulWidget {
 
 class _TextTabState extends State<TextTab> {
   final _controller = TextEditingController();
-  double? _score;
+  double? _aiScore;
+  PlagiarismResult? _plag;
   String? _error;
-  bool _loading = false;
+  String? _busy; // 正在做的事（显示在转圈下面）
 
   @override
   void initState() {
@@ -215,27 +218,37 @@ class _TextTabState extends State<TextTab> {
     super.dispose();
   }
 
-  Future<void> _check() async {
+  Future<void> _run(String label, Future<void> Function(String text) job) async {
     FocusScope.of(context).unfocus();
     setState(() {
-      _score = null;
+      _aiScore = null;
+      _plag = null;
       _error = null;
-      _loading = true;
+      _busy = label;
     });
     try {
-      final score = await detectAiText(_controller.text.trim());
-      if (mounted) setState(() => _score = score);
+      await job(_controller.text.trim());
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) setState(() => _busy = null);
     }
   }
+
+  Future<void> _checkAi() => _run('正在检测是否为 AI 生成…', (text) async {
+        final score = await detectAiText(text);
+        if (mounted) setState(() => _aiScore = score);
+      });
+
+  Future<void> _checkPlag() => _run('正在网上比对，通常要 1~2 分钟…', (text) async {
+        final result = await checkPlagiarism(text);
+        if (mounted) setState(() => _plag = result);
+      });
 
   @override
   Widget build(BuildContext context) {
     final length = _controller.text.trim().length;
-    final enough = length >= minTextLength;
+    final busy = _busy != null;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -247,9 +260,7 @@ class _TextTabState extends State<TextTab> {
           decoration: InputDecoration(
             hintText: '把要检测的文章、帖子粘贴到这里',
             border: const OutlineInputBorder(),
-            helperText: enough
-                ? '$length 字'
-                : '$length / $minTextLength 字（太短的文字检测不准，至少 $minTextLength 字）',
+            helperText: '$length 字（AI 检测至少 $minAiChars 字，查重至少 $minPlagChars 字）',
           ),
         ),
         const SizedBox(height: 12),
@@ -257,97 +268,178 @@ class _TextTabState extends State<TextTab> {
           children: [
             Expanded(
               child: FilledButton.icon(
-                onPressed: (_loading || !enough) ? null : _check,
-                icon: const Icon(Icons.search),
-                label: const Text('检测'),
+                onPressed: (busy || length < minAiChars) ? null : _checkAi,
+                icon: const Icon(Icons.smart_toy_outlined),
+                label: const Text('AI 检测'),
               ),
             ),
             const SizedBox(width: 12),
-            OutlinedButton(
-              onPressed: _loading || length == 0
-                  ? null
-                  : () => setState(() {
-                        _controller.clear();
-                        _score = null;
-                        _error = null;
-                      }),
-              child: const Text('清空'),
+            Expanded(
+              child: FilledButton.tonalIcon(
+                onPressed: (busy || length < minPlagChars) ? null : _checkPlag,
+                icon: const Icon(Icons.content_copy),
+                label: const Text('查重'),
+              ),
             ),
           ],
         ),
-        const SizedBox(height: 24),
-        if (_loading) const Center(child: CircularProgressIndicator()),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: busy || length == 0
+                ? null
+                : () => setState(() {
+                      _controller.clear();
+                      _aiScore = null;
+                      _plag = null;
+                      _error = null;
+                    }),
+            child: const Text('清空'),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (busy)
+          Column(children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 12),
+            Text(_busy!),
+          ]),
         if (_error != null) ErrorText(_error!),
-        if (_score != null) ResultCard(score: _score!, kind: ContentKind.text),
+        if (_aiScore != null) ResultCard(score: _aiScore!, kind: ContentKind.text),
+        if (_plag != null) PlagiarismCard(result: _plag!),
       ],
     );
   }
 }
 
-/// 拿 Copyleaks 的登录 token（有效 48 小时，缓存在本机）。
-Future<String> _copyleaksToken(SharedPreferences prefs) async {
-  final cached = prefs.getString(_kClToken);
-  final exp = DateTime.tryParse(prefs.getString(_kClTokenExp) ?? '');
-  if (cached != null && exp != null &&
-      exp.isAfter(DateTime.now().add(const Duration(minutes: 10)))) {
-    return cached;
+Future<Map<String, dynamic>> _server(String method, String path, [Object? body]) async {
+  if (serverUrl.isEmpty || appToken.isEmpty) {
+    throw '文字检测的服务器还没配置好（见 README 的"服务器"一节）。';
   }
-
-  final email = prefs.getString(_kClEmail) ?? '';
-  final key = prefs.getString(_kClKey) ?? '';
-  if (email.isEmpty || key.isEmpty) {
-    throw '还没填 Copyleaks 账号：点右上角的钥匙图标填写。';
-  }
-
-  final response = await http
-      .post(
-        Uri.parse('https://id.copyleaks.com/v3/account/login/api'),
-        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
-        body: jsonEncode({'email': email, 'key': key}),
-      )
-      .timeout(const Duration(seconds: 30));
-
-  if (response.statusCode == 401) throw 'Copyleaks 邮箱或 API key 不对，请检查设置。';
-  if (response.statusCode == 429) throw 'Copyleaks 登录太频繁，等 5 分钟再试。';
-  if (response.statusCode != 200) throw 'Copyleaks 登录失败（${response.statusCode}）';
-
-  final body = jsonDecode(response.body) as Map<String, dynamic>;
-  final token = body['access_token'] as String;
-  await prefs.setString(_kClToken, token);
-  await prefs.setString(_kClTokenExp, (body['.expires'] as String?) ?? '');
-  return token;
-}
-
-/// 调用 Copyleaks 的 AI 文字检测，返回 0~1 的 AI 生成概率。
-Future<double> detectAiText(String text) async {
-  if (text.length < minTextLength) throw '文字太短，至少 $minTextLength 字。';
-
-  final prefs = await SharedPreferences.getInstance();
-  final token = await _copyleaksToken(prefs);
-  final scanId = 'app${DateTime.now().millisecondsSinceEpoch}${Random().nextInt(9999)}';
-
-  final response = await http
-      .post(
-        Uri.parse('https://api.copyleaks.com/v2/writer-detector/$scanId/check'),
-        headers: {
-          'Authorization': 'Bearer $token',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({'text': text}),
-      )
+  final uri = Uri.parse('$serverUrl/$path');
+  final headers = {'x-app-token': appToken, 'Content-Type': 'application/json'};
+  final response = await (method == 'GET'
+          ? http.get(uri, headers: headers)
+          : http.post(uri, headers: headers, body: jsonEncode(body)))
       .timeout(const Duration(seconds: 60));
 
-  if (response.statusCode == 401) {
-    await prefs.remove(_kClToken); // token 失效，下次重新登录
-    throw 'Copyleaks 登录已过期，请再点一次检测。';
+  Map<String, dynamic> data;
+  try {
+    data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+  } catch (_) {
+    throw '服务器返回异常（${response.statusCode}）';
   }
-  if (response.statusCode == 402) throw 'Copyleaks 额度用完了。';
-  if (response.statusCode != 200) {
-    throw '检测失败（${response.statusCode}）：${response.body}';
-  }
+  if (response.statusCode != 200) throw data['error'] ?? '服务器出错（${response.statusCode}）';
+  return data;
+}
 
-  final body = jsonDecode(response.body) as Map<String, dynamic>;
-  return ((body['summary'] as Map)['ai'] as num).toDouble();
+/// AI 文字检测，返回 0~1 的 AI 生成概率。
+Future<double> detectAiText(String text) async {
+  final data = await _server('POST', 'ai-text', {'text': text});
+  return (data['ai'] as num).toDouble();
+}
+
+class PlagiarismMatch {
+  PlagiarismMatch(this.title, this.url, this.matchedWords);
+  final String title;
+  final String url;
+  final int matchedWords;
+}
+
+class PlagiarismResult {
+  PlagiarismResult(this.score, this.totalWords, this.matches);
+  final double score; // 0~100
+  final int? totalWords;
+  final List<PlagiarismMatch> matches;
+}
+
+/// 提交查重，然后每 4 秒问一次服务器，最多等 4 分钟。
+Future<PlagiarismResult> checkPlagiarism(String text) async {
+  final id = (await _server('POST', 'plagiarism', {'text': text}))['id'] as String;
+  final deadline = DateTime.now().add(const Duration(minutes: 4));
+
+  while (DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(seconds: 4));
+    final data = await _server('GET', 'plagiarism/$id');
+    if (data['status'] == 'error') throw data['error'] ?? '查重出错';
+    if (data['status'] == 'done') {
+      final matches = ((data['matches'] as List?) ?? [])
+          .map((m) => PlagiarismMatch(
+                (m['title'] ?? '') as String,
+                (m['url'] ?? '') as String,
+                ((m['matchedWords'] ?? 0) as num).toInt(),
+              ))
+          .toList();
+      return PlagiarismResult(
+        ((data['score'] ?? 0) as num).toDouble(),
+        (data['total_words'] as num?)?.toInt(),
+        matches,
+      );
+    }
+  }
+  throw '查重超时了，稍后再试。';
+}
+
+class PlagiarismCard extends StatelessWidget {
+  const PlagiarismCard({super.key, required this.result});
+  final PlagiarismResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    final percent = result.score.round();
+    final (Color color, String verdict) = switch (percent) {
+      >= 50 => (Colors.red, '大段内容在网上已经出现过'),
+      >= 15 => (Colors.orange, '部分内容和网上重合'),
+      > 0 => (Colors.amber.shade700, '少量重合，可能是常见说法或引用'),
+      _ => (Colors.green, '没在网上找到重合内容'),
+    };
+    final theme = Theme.of(context);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('与网上内容的重合度', style: theme.textTheme.labelLarge),
+            const SizedBox(height: 4),
+            Text('$percent%',
+                style: theme.textTheme.displayMedium
+                    ?.copyWith(color: color, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(
+                value: (result.score / 100).clamp(0.0, 1.0),
+                minHeight: 10,
+                color: color,
+                backgroundColor: color.withValues(alpha: 0.15),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(verdict, style: theme.textTheme.titleMedium),
+            if (result.matches.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('重合最多的来源：', style: theme.textTheme.labelLarge),
+              for (final m in result.matches)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  leading: const Icon(Icons.link),
+                  title: Text(m.title.isEmpty ? m.url : m.title,
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                  subtitle: Text('${Uri.tryParse(m.url)?.host ?? m.url} · 重合 ${m.matchedWords} 词'),
+                  onTap: () => launchUrl(Uri.parse(m.url), mode: LaunchMode.externalApplication),
+                ),
+            ],
+            const SizedBox(height: 12),
+            Text('只能查到公开网页；Instagram、Facebook 等需要登录的社交媒体内容查不到。',
+                style: theme.textTheme.bodySmall),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 // ───────────────────────── 共用 ─────────────────────────
@@ -363,45 +455,29 @@ class ErrorText extends StatelessWidget {
       Text(message, style: TextStyle(color: Theme.of(context).colorScheme.error));
 }
 
-/// 填写 / 修改所有密钥的对话框。
+/// 填写 / 修改 Sightengine 密钥（图片检测用）。
 Future<void> showKeyDialog(BuildContext context) async {
   final prefs = await SharedPreferences.getInstance();
   final seUser = TextEditingController(text: prefs.getString(_kUser) ?? '');
   final seSecret = TextEditingController(text: prefs.getString(_kSecret) ?? '');
-  final clEmail = TextEditingController(text: prefs.getString(_kClEmail) ?? '');
-  final clKey = TextEditingController(text: prefs.getString(_kClKey) ?? '');
   if (!context.mounted) return;
 
   await showDialog<void>(
     context: context,
     builder: (ctx) => AlertDialog(
-      title: const Text('检测服务密钥'),
+      title: const Text('图片检测密钥（Sightengine）'),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('图片：Sightengine', style: Theme.of(ctx).textTheme.titleSmall),
             TextField(controller: seUser, decoration: const InputDecoration(labelText: 'API user')),
             TextField(
               controller: seSecret,
               obscureText: true,
               decoration: const InputDecoration(labelText: 'API secret'),
             ),
-            const SizedBox(height: 20),
-            Text('文字：Copyleaks', style: Theme.of(ctx).textTheme.titleSmall),
-            TextField(
-              controller: clEmail,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: '注册邮箱'),
-            ),
-            TextField(
-              controller: clKey,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'API key'),
-            ),
             const SizedBox(height: 12),
-            const Text('只保存在本机。只用其中一项功能的话，另一项可以不填。'),
+            const Text('只保存在本机。文字检测走服务器，这里不用填。'),
           ],
         ),
       ),
@@ -409,15 +485,8 @@ Future<void> showKeyDialog(BuildContext context) async {
         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
         FilledButton(
           onPressed: () async {
-            final oldEmail = prefs.getString(_kClEmail);
-            final oldKey = prefs.getString(_kClKey);
             await prefs.setString(_kUser, seUser.text.trim());
             await prefs.setString(_kSecret, seSecret.text.trim());
-            await prefs.setString(_kClEmail, clEmail.text.trim());
-            await prefs.setString(_kClKey, clKey.text.trim());
-            if (oldEmail != clEmail.text.trim() || oldKey != clKey.text.trim()) {
-              await prefs.remove(_kClToken); // 换了账号，旧 token 作废
-            }
             if (ctx.mounted) Navigator.pop(ctx);
           },
           child: const Text('保存'),
