@@ -1,15 +1,17 @@
-# AI 图片检测 · 第一版
+# AI 检测 · 第二版
 
-选一张图（相册或拍照）→ 发给 Sightengine 检测 → 显示 AI 生成概率和一句说明。
+- **图片**：相册选图或拍照 → Sightengine 检测 → AI 生成概率
+- **文字**：粘贴文章/帖子（至少 255 字）→ Copyleaks 检测 → AI 生成概率
 安卓和 iOS 共用一套 Flutter 代码。
 
 ## 安装到安卓手机
 每次推送代码，GitHub 会自动编译。打开仓库的 Releases 页面，下载最新的 `AIDetector.apk`，在手机上安装（需要允许"安装未知来源应用"）。
 
 ## 第一次使用
-1. 去 sightengine.com 注册，免费额度够用，在后台拿到 `API user` 和 `API secret`
-2. 打开 APP，点右上角的钥匙图标，填入两个密钥并保存（只保存在手机上）
-3. 从相册选图或拍照，看结果
+1. 图片：去 sightengine.com 注册，在后台拿到 `API user` 和 `API secret`
+2. 文字：去 copyleaks.com 注册，在 API 设置页拿到 `API key`（配合注册邮箱使用）
+3. 打开 APP，点右上角的钥匙图标填好并保存（只保存在手机上）
+4. 底部切换"图片 / 文字"开始检测
 
 ## 自己在电脑上运行（可选）
     flutter create . --platforms=android,ios --org com.franke --project-name ai_detector

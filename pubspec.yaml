@@ -1,7 +1,7 @@
 name: ai_detector
 description: 检测图片是否由 AI 生成（第一版）
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
